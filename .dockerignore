@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+downloads/
+config.json
+.git/
+start.bat
