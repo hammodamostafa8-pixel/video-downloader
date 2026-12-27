@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: video-downloader
+    runtime: docker
+    plan: free
+    envVars:
+      - key: CLOUD_MODE
+        value: "1"
+      - key: HOST
+        value: "0.0.0.0"
