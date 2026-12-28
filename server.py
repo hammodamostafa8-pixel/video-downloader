@@ -1,14 +1,19 @@
+import html as html_lib
+import ipaddress
 import json
 import mimetypes
 import os
 import re
 import shutil
+import socket
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, quote, urljoin, urlparse
+from urllib.request import Request, urlopen
 
 try:
     import yt_dlp
@@ -117,11 +122,278 @@ def format_duration(seconds):
     return f"{m}:{s:02d}"
 
 
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+DIRECT_MEDIA_EXTS = (".mp4", ".webm", ".mkv", ".mov", ".m4v", ".m3u8", ".mpd")
+
+
+def get_origin(url):
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc}"
+
+
 def is_valid_url(url):
     if not url or not isinstance(url, str):
         return False
     parsed = urlparse(url.strip())
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def is_safe_url(url):
+    if not is_valid_url(url):
+        return False
+    if not CLOUD_MODE:
+        return True
+    parsed = urlparse(url.strip())
+    host = parsed.hostname or ""
+    if host.lower() in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        return False
+    try:
+        ip = ipaddress.ip_address(socket.gethostbyname(host))
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def fetch_html(url, referer=None, timeout=15):
+    headers = {
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+    }
+    if referer:
+        headers["Referer"] = referer
+    req = Request(url, headers=headers)
+    with urlopen(req, timeout=timeout) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if any(ctype.startswith(p) for p in ("video/", "audio/", "application/vnd.apple.mpegurl", "application/x-mpegurl")):
+            return "", ctype, resp.geturl()
+        raw = resp.read(2_500_000)  # max 2.5 MB HTML
+        charset = "utf-8"
+        m = re.search(r"charset=([\w-]+)", ctype)
+        if m:
+            charset = m.group(1)
+        try:
+            text = raw.decode(charset, errors="replace")
+        except LookupError:
+            text = raw.decode("utf-8", errors="replace")
+        return text, ctype, resp.geturl()
+
+
+def normalize_candidate_url(raw_url, base_url):
+    if not raw_url:
+        return ""
+    u = html_lib.unescape(raw_url.strip())
+    u = u.replace("\\/", "/").replace("\\u0026", "&").replace("\\u003d", "=")
+    if u.startswith("//"):
+        u = "https:" + u
+    elif not u.startswith(("http://", "https://")):
+        u = urljoin(base_url, u)
+    return u
+
+
+def score_media_url(url):
+    low = url.lower()
+    if any(skip in low for skip in ("doubleclick", "googlesyndication", "adsystem", "analytics", "pixel", "beacon", "trailer_thumb", "poster")):
+        return -100
+    score = 0
+    if ".m3u8" in low:
+        score += 50
+    elif ".mpd" in low:
+        score += 45
+    elif ".mp4" in low:
+        score += 40
+    elif ".webm" in low or ".mov" in low or ".m4v" in low:
+        score += 30
+    if any(q in low for q in ("1080", "hd", "high", "master", "playlist")):
+        score += 10
+    if any(q in low for q in ("thumb", "preview", "sample", "small", "144p", "240p")):
+        score -= 15
+    return score
+
+
+def extract_media_candidates_from_html(page_html, base_url):
+    candidates = []
+    iframes = []
+    title = ""
+    thumb = ""
+
+    # Title / thumbnail metadata
+    m_title = (
+        re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.I)
+        or re.search(r'<title[^>]*>(.*?)</title>', page_html, re.I | re.S)
+    )
+    if m_title:
+        title = html_lib.unescape(re.sub(r"\s+", " ", m_title.group(1)).strip())
+
+    m_thumb = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.I)
+    if m_thumb:
+        thumb = normalize_candidate_url(m_thumb.group(1), base_url)
+
+    # 1. OpenGraph / Twitter video meta tags
+    meta_patterns = [
+        r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:video(?::url|:secure_url)?["\']',
+        r'<meta[^>]+name=["\']twitter:player:stream["\'][^>]+content=["\']([^"\']+)["\']',
+    ]
+    for pat in meta_patterns:
+        for m in re.findall(pat, page_html, re.I):
+            candidates.append(normalize_candidate_url(m, base_url))
+
+    # 2. <video src> and <source src>
+    for m in re.findall(r'<(?:video|source)[^>]+src=["\']([^"\']+)["\']', page_html, re.I):
+        candidates.append(normalize_candidate_url(m, base_url))
+
+    # 3. JSON-LD contentUrl / embedUrl
+    for m in re.findall(r'"contentUrl"\s*:\s*"([^"]+)"', page_html, re.I):
+        candidates.append(normalize_candidate_url(m, base_url))
+    for m in re.findall(r'"embedUrl"\s*:\s*"([^"]+)"', page_html, re.I):
+        u = normalize_candidate_url(m, base_url)
+        if is_valid_url(u):
+            iframes.append(u)
+
+    # 4. Raw .m3u8 / .mpd / .mp4 / .webm URLs inside HTML / inline JS
+    unescaped_html = page_html.replace("\\/", "/")
+    for m in re.findall(r'https?://[^\s"\'<>\\]+?\.(?:m3u8|mpd|mp4|webm|mov|m4v)(?:\?[^\s"\'<>\\]*)?', unescaped_html, re.I):
+        candidates.append(normalize_candidate_url(m, base_url))
+
+    # 5. Embedded iframes
+    for m in re.findall(r'<iframe[^>]+src=["\']([^"\']+)["\']', page_html, re.I):
+        u = normalize_candidate_url(m, base_url)
+        if is_valid_url(u) and not any(skip in u.lower() for skip in ("googletagmanager", "doubleclick", "facebook.com/tr", "recaptcha", "hcaptcha", "challenges.cloudflare")):
+            iframes.append(u)
+
+    # Deduplicate and rank
+    seen = set()
+    unique_candidates = []
+    for c in candidates:
+        if is_valid_url(c) and c not in seen:
+            seen.add(c)
+            sc = score_media_url(c)
+            if sc > -50:
+                unique_candidates.append((sc, c))
+    unique_candidates.sort(key=lambda x: x[0], reverse=True)
+
+    unique_iframes = []
+    seen_if = set()
+    for u in iframes:
+        if u not in seen_if:
+            seen_if.add(u)
+            unique_iframes.append(u)
+
+    return {
+        "title": title,
+        "thumbnail": thumb,
+        "media_urls": [u for _, u in unique_candidates[:10]],
+        "iframes": unique_iframes[:5],
+    }
+
+
+def discover_video_from_page(url, depth=0):
+    """Fetch any webpage and discover playable video URLs (.m3u8, .mpd, .mp4, embeds)."""
+    if not is_safe_url(url) or depth > 1:
+        return {"title": "", "thumbnail": "", "media_urls": [], "iframes": [], "referer": url}
+
+    low_path = urlparse(url).path.lower()
+    if low_path.endswith(DIRECT_MEDIA_EXTS):
+        return {
+            "title": Path(low_path).stem or "video",
+            "thumbnail": "",
+            "media_urls": [url],
+            "iframes": [],
+            "referer": get_origin(url) + "/",
+        }
+
+    try:
+        page_html, ctype, final_url = fetch_html(url, referer=get_origin(url) + "/")
+    except Exception:
+        return {"title": "", "thumbnail": "", "media_urls": [], "iframes": [], "referer": url}
+
+    if not page_html:
+        # Response itself is a direct video stream!
+        return {
+            "title": Path(urlparse(final_url).path).stem or "video",
+            "thumbnail": "",
+            "media_urls": [final_url],
+            "iframes": [],
+            "referer": get_origin(url) + "/",
+        }
+
+    result = extract_media_candidates_from_html(page_html, final_url)
+    result["referer"] = final_url
+
+    # If no direct media found, inspect embedded iframes (1 level deep)
+    if not result["media_urls"] and result["iframes"] and depth == 0:
+        for iframe_url in result["iframes"][:3]:
+            sub = discover_video_from_page(iframe_url, depth=1)
+            if sub.get("media_urls"):
+                result["media_urls"].extend(sub["media_urls"])
+                result["referer"] = iframe_url
+                if not result["title"] and sub.get("title"):
+                    result["title"] = sub["title"]
+                if not result["thumbnail"] and sub.get("thumbnail"):
+                    result["thumbnail"] = sub["thumbnail"]
+                break
+
+    return result
+
+
+def build_base_ydl_headers(referer_url):
+    return {
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+        "Referer": referer_url,
+    }
+
+
+def download_direct_stream(media_url, out_dir, referer_url, title_hint, update_job):
+    """Fallback direct HTTP streaming downloader for raw .mp4/.webm/.mov links."""
+    parsed = urlparse(media_url)
+    ext = Path(parsed.path).suffix.lower()
+    if ext not in (".mp4", ".webm", ".mkv", ".mov", ".m4v"):
+        ext = ".mp4"
+    safe_title = re.sub(r'[\\/*?:"<>|]+', "_", (title_hint or "video")).strip()[:100] or "video"
+    filename = f"{safe_title}{ext}"
+    out_path = Path(out_dir) / filename
+
+    headers = {
+        "User-Agent": BROWSER_UA,
+        "Referer": referer_url,
+        "Accept": "*/*",
+    }
+    req = Request(media_url, headers=headers)
+    start_time = time.time()
+    downloaded = 0
+    with urlopen(req, timeout=30) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        with open(out_path, "wb") as f:
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                elapsed = max(time.time() - start_time, 0.001)
+                speed_bps = downloaded / elapsed
+                pct = (downloaded / total * 100) if total > 0 else 0
+                eta_s = int((total - downloaded) / speed_bps) if (total > 0 and speed_bps > 0) else 0
+                update_job(
+                    status="downloading",
+                    progress=round(min(pct, 99.9), 1),
+                    speed=f"{format_bytes(speed_bps)}/s",
+                    eta=f"{eta_s}s" if eta_s else "—",
+                    downloaded=format_bytes(downloaded),
+                    total=format_bytes(total) if total else "—",
+                    message="جاري التحميل المباشر...",
+                )
+    return str(out_path), filename
 
 
 def get_download_files(download_dir):
@@ -193,6 +465,8 @@ def run_download_job(job_id, url, quality, download_dir):
         "restrictfilenames": False,
         "windowsfilenames": True,
         "concurrent_fragment_downloads": 4,
+        "geo_bypass": True,
+        "http_headers": build_base_ydl_headers(get_origin(url) + "/"),
     }
 
     if quality == "audio":
@@ -225,9 +499,30 @@ def run_download_job(job_id, url, quality, download_dir):
             }
         )
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+    def finalize_job(title, final_path):
+        filename = Path(final_path).name if final_path else ""
+        update_job(
+            status="completed",
+            progress=100.0,
+            title=title,
+            filename=filename,
+            filepath=final_path,
+            download_url=f"/api/file?id={job_id}" if final_path else "",
+            finished_at=time.time(),
+            download_dir=download_dir,
+            speed="—",
+            eta="0s",
+            message="تم تجهيز الملف بنجاح!" if CLOUD_MODE else "تم التحميل بنجاح وحفظ الفيديو في الحاسوب!",
+        )
+
+    def try_ytdlp_download(target_url, extra_headers=None, force_generic=False):
+        opts = dict(ydl_opts)
+        if extra_headers:
+            opts["http_headers"] = extra_headers
+        if force_generic:
+            opts["force_generic_extractor"] = True
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_url, download=True)
             title = info.get("title") or "فيديو"
             final_path = ""
             if info.get("requested_downloads"):
@@ -244,27 +539,68 @@ def run_download_job(job_id, url, quality, download_dir):
                 )
                 if candidates:
                     final_path = str(candidates[0])
-            filename = Path(final_path).name if final_path else ""
-            update_job(
-                status="completed",
-                progress=100.0,
-                title=title,
-                filename=filename,
-                filepath=final_path,
-                download_url=f"/api/file?id={job_id}" if final_path else "",
-                finished_at=time.time(),
-                download_dir=download_dir,
-                speed="—",
-                eta="0s",
-                message="تم تجهيز الملف بنجاح!" if CLOUD_MODE else "تم التحميل بنجاح وحفظ الفيديو في الحاسوب!",
-            )
+            return title, final_path
+
+    # Stage 1: Standard yt-dlp extraction (1000+ supported sites + generic)
+    first_error = ""
+    try:
+        title, final_path = try_ytdlp_download(url)
+        finalize_job(title, final_path)
+        return
     except Exception as e:
-        err_msg = strip_ansi(str(e))
-        update_job(
-            status="error",
-            error=err_msg,
-            message=f"حدث خطأ أثناء التحميل: {err_msg}",
-        )
+        first_error = strip_ansi(str(e))
+
+    # Stage 2: Deep HTML / iframe / HLS / MP4 scraper fallback for ANY unknown site
+    update_job(status="starting", progress=0, message="الموقع غير معروف — جاري البحث العميق عن الفيديو داخل الصفحة...")
+    discovered = discover_video_from_page(url)
+    referer_url = discovered.get("referer") or url
+    title_hint = discovered.get("title") or "video"
+
+    for candidate in discovered.get("media_urls", []):
+        if not is_safe_url(candidate):
+            continue
+        # Try yt-dlp on discovered stream URL (handles .m3u8, .mpd, .mp4 with audio merge)
+        try:
+            title, final_path = try_ytdlp_download(
+                candidate,
+                extra_headers=build_base_ydl_headers(referer_url),
+                force_generic=False,
+            )
+            finalize_job(title_hint if title in ("", "video") else title, final_path)
+            return
+        except Exception:
+            pass
+
+        # Stage 3: Raw direct HTTP streaming fallback for plain video files
+        low_path = urlparse(candidate).path.lower()
+        if not low_path.endswith((".m3u8", ".mpd")) and quality != "audio":
+            try:
+                final_path, _ = download_direct_stream(candidate, job_dir, referer_url, title_hint, update_job)
+                finalize_job(title_hint, final_path)
+                return
+            except Exception:
+                pass
+
+    # If still failed, try embedded iframes directly with yt-dlp
+    for iframe_url in discovered.get("iframes", []):
+        if not is_safe_url(iframe_url):
+            continue
+        try:
+            title, final_path = try_ytdlp_download(
+                iframe_url,
+                extra_headers=build_base_ydl_headers(referer_url),
+            )
+            finalize_job(title, final_path)
+            return
+        except Exception:
+            pass
+
+    err_msg = first_error or "لم يتم العثور على رابط فيديو قابل للتحميل في هذه الصفحة."
+    update_job(
+        status="error",
+        error=err_msg,
+        message=f"تعذّر استخراج الفيديو من هذا الموقع: {err_msg}",
+    )
 
 
 class DownloaderHandler(BaseHTTPRequestHandler):
@@ -351,8 +687,8 @@ class DownloaderHandler(BaseHTTPRequestHandler):
                 )
                 return
             url = (qs.get("url", [""])[0]).strip()
-            if not is_valid_url(url):
-                self.send_json({"error": "يرجى إدخال رابط صحيح يبدأ بـ http:// أو https://"}, status=400)
+            if not is_safe_url(url):
+                self.send_json({"error": "يرجى إدخال رابط عام صحيح يبدأ بـ http:// أو https://"}, status=400)
                 return
             try:
                 opts = {
@@ -360,6 +696,8 @@ class DownloaderHandler(BaseHTTPRequestHandler):
                     "no_warnings": True,
                     "noplaylist": True,
                     "skip_download": True,
+                    "geo_bypass": True,
+                    "http_headers": build_base_ydl_headers(get_origin(url) + "/"),
                 }
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=False)
@@ -374,6 +712,20 @@ class DownloaderHandler(BaseHTTPRequestHandler):
                     }
                 )
             except Exception as e:
+                # Fallback: deep HTML / iframe / HLS / MP4 discovery
+                discovered = discover_video_from_page(url)
+                if discovered.get("media_urls") or discovered.get("iframes"):
+                    self.send_json(
+                        {
+                            "title": discovered.get("title") or "فيديو مكتشف تلقائياً",
+                            "thumbnail": discovered.get("thumbnail") or "",
+                            "duration": "",
+                            "uploader": urlparse(url).netloc,
+                            "platform": "Auto-Detected",
+                            "url": url,
+                        }
+                    )
+                    return
                 self.send_json(
                     {"error": f"تعذر قراءة الرابط: {strip_ansi(str(e))}"},
                     status=400,
@@ -444,8 +796,8 @@ class DownloaderHandler(BaseHTTPRequestHandler):
 
             url = (body.get("url") or "").strip()
             quality = (body.get("quality") or "best").strip()
-            if not is_valid_url(url):
-                self.send_json({"error": "يرجى إدخال رابط فيديو صحيح"}, status=400)
+            if not is_safe_url(url):
+                self.send_json({"error": "يرجى إدخال رابط فيديو عام صحيح"}, status=400)
                 return
 
             cfg = load_config()
