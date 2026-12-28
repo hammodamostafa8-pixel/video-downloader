@@ -420,7 +420,7 @@ def get_download_files(download_dir):
     return files[:30]
 
 
-def run_download_job(job_id, url, quality, download_dir):
+def run_download_job(job_id, url, quality, download_dir, custom_referer=""):
     def update_job(**kwargs):
         with JOBS_LOCK:
             if job_id in JOBS:
@@ -456,6 +456,7 @@ def run_download_job(job_id, url, quality, download_dir):
     job_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(job_dir / "%(title).120B [%(id)s].%(ext)s")
 
+    base_referer = custom_referer.strip() if is_valid_url(custom_referer) else (get_origin(url) + "/")
     ydl_opts = {
         "outtmpl": out_template,
         "progress_hooks": [progress_hook],
@@ -466,7 +467,7 @@ def run_download_job(job_id, url, quality, download_dir):
         "windowsfilenames": True,
         "concurrent_fragment_downloads": 4,
         "geo_bypass": True,
-        "http_headers": build_base_ydl_headers(get_origin(url) + "/"),
+        "http_headers": build_base_ydl_headers(base_referer),
     }
 
     if quality == "audio":
@@ -796,6 +797,7 @@ class DownloaderHandler(BaseHTTPRequestHandler):
 
             url = (body.get("url") or "").strip()
             quality = (body.get("quality") or "best").strip()
+            custom_referer = (body.get("referer") or "").strip()
             if not is_safe_url(url):
                 self.send_json({"error": "يرجى إدخال رابط فيديو عام صحيح"}, status=400)
                 return
@@ -822,7 +824,7 @@ class DownloaderHandler(BaseHTTPRequestHandler):
 
             t = threading.Thread(
                 target=run_download_job,
-                args=(job_id, url, quality, cfg["download_dir"]),
+                args=(job_id, url, quality, cfg["download_dir"], custom_referer),
                 daemon=True,
             )
             t.start()
