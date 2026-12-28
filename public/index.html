@@ -606,6 +606,19 @@
       </div>
     </div>
 
+    <div class="card" id="helperCard">
+      <div class="downloads-header">
+        <h2>🧲 أداة صيد الفيديو من أي موقع (للمواقع غير المعروفة والأنمي)</h2>
+      </div>
+      <p style="font-size: 13px; color: var(--muted); margin-bottom: 12px;">
+        إذا موقع ما حبّش يتحمّل بالرابط العادي، اسحب هاد الزر مرة وحدة لشريط المفضلة (Bookmarks Bar) في متصفحك. بعدين في أي موقع يخدم فيه الفيديو، كليكي عليه مرة وحدة برك وراح يجبدلك رابط الفيديو (<code>.m3u8</code> / <code>.mp4</code>) ويحطّو هنا ديريكت بلا F12!
+      </p>
+      <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+        <a id="bookmarkletLink" class="btn btn-secondary" href="#" onclick="return false;" title="اسحب هذا الزر إلى شريط المفضلة في متصفحك" style="text-decoration: none; border-style: dashed; border-color: rgba(139,92,246,0.6); color: #ddd6fe;">⚡ اسحبني للمفضلة: صيد الفيديو</a>
+        <button type="button" class="mini-btn" id="copyBookmarkletBtn">نسخ الكود</button>
+      </div>
+    </div>
+
     <div class="card" id="folderCard">
       <div class="folder-bar">
         <span class="section-label" style="margin-bottom: 0;">📁 مجلد الحفظ على حاسوبك:</span>
@@ -671,6 +684,37 @@
     let selectedQuality = 'best';
     let pollTimer = null;
     let isCloudMode = false;
+    let customReferer = '';
+
+    // Setup bookmarklet pointing to current app origin
+    (function setupBookmarklet() {
+      const origin = window.location.origin;
+      const code = `javascript:(function(){var h='${origin}',r=location.href,es=[];document.querySelectorAll('video,source').forEach(function(e){if(e.currentSrc)es.push(e.currentSrc);if(e.src)es.push(e.src);});try{performance.getEntriesByType('resource').forEach(function(x){if(/\\.(m3u8|mpd|mp4|webm|mov)(\\?|$)/i.test(x.name))es.push(x.name);});}catch(e){}es=es.filter(function(x){return /^https?:\\/\\//i.test(x);});var best=es.find(function(x){return /\\.m3u8/i.test(x);})||es.find(function(x){return /\\.mpd/i.test(x);})||es.find(function(x){return /\\.mp4/i.test(x);})||es[0]||r;window.open(h+'/?url='+encodeURIComponent(best)+'&referer='+encodeURIComponent(r),'_blank');})();`;
+      const bm = document.getElementById('bookmarkletLink');
+      const copyBtn = document.getElementById('copyBookmarkletBtn');
+      if (bm) bm.href = code;
+      if (copyBtn) {
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(code);
+            copyBtn.textContent = 'تم النسخ ✅';
+            setTimeout(() => copyBtn.textContent = 'نسخ الكود', 2000);
+          } catch {}
+        });
+      }
+    })();
+
+    // Auto-fill from ?url=...&referer=... query parameters
+    (function loadFromQuery() {
+      const params = new URLSearchParams(window.location.search);
+      const qUrl = params.get('url');
+      const qRef = params.get('referer');
+      if (qRef) customReferer = qRef;
+      if (qUrl) {
+        urlInput.value = qUrl;
+        setTimeout(() => { fetchVideoInfo(); }, 300);
+      }
+    })();
 
     // Quality selection
     qualityGrid.addEventListener('click', (e) => {
@@ -774,7 +818,7 @@
         const res = await fetch('/api/download', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url, quality: selectedQuality })
+          body: JSON.stringify({ url, quality: selectedQuality, referer: customReferer })
         });
         const data = await res.json();
         if (!res.ok) {
